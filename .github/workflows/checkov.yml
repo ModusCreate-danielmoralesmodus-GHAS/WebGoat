@@ -1,0 +1,151 @@
+name: checkov
+
+# Controls when the workflow will run
+on:
+  # Triggers the workflow on push or pull request events but only for the "main" branch
+  push:
+    branches:
+      - main
+  pull_request:
+
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+
+# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+jobs:
+  # This workflow contains a single job called "scan"
+  scan:
+    permissions:
+      contents: read # for actions/checkout to fetch code
+      security-events: write # for github/codeql-action/upload-sarif to upload SARIF results
+      actions: read # only required for a private repository by github/codeql-action/upload-sarif to get the Action run status
+      
+    # The type of runner that the job will run on
+    runs-on: ubuntu-latest
+
+    # Steps represent a sequence of tasks that will be executed as part of the job
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so follow-up steps can access it
+      - uses: actions/checkout@v3
+
+      - name: Checkov GitHub Action
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          # This will add both a CLI output to the console and create a results.sarif file
+          output_format: cli,sarif
+          output_file_path: console,results.sarif
+          skip_check: CKV_AWS_135
+          soft_fail: true # optional: do not return an error code if there are failed checks
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4 html5lib
+
+      - name: Convert SARIF severity based on security-severity
+        run: |
+            import requests
+            import json
+            from bs4 import BeautifulSoup
+                        
+            def scrape_policy_details(url,rule):
+                response = requests.get(url)
+                response.raise_for_status()
+                soup = BeautifulSoup(response.text, 'html5lib')
+
+                # Find the Policy Details section
+                details_header = soup.find('h3', id='policy-details')
+                if not details_header:
+                    return None
+
+                table = details_header.find_next('div', class_='table')
+                if not table:
+                    return None
+
+                finding = {       
+                    "fullDescription": "",
+                    "properties": {
+                        "tags": [
+                            "security",
+                            "infrastructure"
+                        ],
+                        "id":rule["id"],
+                        "name":rule["name"],
+                        "kind": "problem",
+                        "description":"",
+                        "precision": "high",
+                        "problem.severity": "error",
+                        "security-severity": "0.0"
+                    }
+                }
+
+                # Find all divs inside the table
+                divs = table.find_all('div')
+                for i in range(len(divs)):
+                    if divs[i].get_text(strip=True) == 'Severity':
+                        # The next div contains the severity value
+                        severity_value = divs[i+1].get_text(strip=True).lower()
+                        if severity_value == "none":
+                            finding["properties"]["security-severity"] = "0.0"
+                        elif severity_value == "low":
+                            finding["properties"]["security-severity"] = "3.9"
+                        elif severity_value == "medium":
+                            finding["properties"]["security-severity"] = "6.9"
+                        elif severity_value == "high":
+                            finding["properties"]["security-severity"] = "8.9"
+                        elif severity_value == "critical":
+                            finding["properties"]["security-severity"] = "10.0"
+
+                # Extract description
+                description_header = soup.find('h3', id='description')
+                description_text = ""
+                if description_header:
+                    desc_p = description_header.find_next('p')
+                    if desc_p:
+                        description_text = desc_p.get_text(strip=True)
+
+                # Extract Fix - Buildtime
+                fix_header = soup.find('h3', id='fix---buildtime')
+                fix_text = ""
+                if fix_header:
+                    # Collect all elements until the next h3 or end of parent
+                    fix_parts = []
+                    for sibling in fix_header.find_next_siblings():
+                        if sibling.name == 'h3':
+                            break
+                        fix_parts.append(sibling.get_text("\n", strip=True))
+                    fix_text = "\n".join(fix_parts)
+
+                # Combine into fullDescription
+                full_description = description_text
+                if fix_text:
+                    full_description += "\n\nFix - Buildtime:\n" + fix_text
+                finding["fullDescription"] = full_description
+                finding["properties"]["description"] = full_description
+
+                return finding
+
+            with open("results.sarif", "r") as f:
+                sarif = json.load(f)
+
+            for rule in sarif.get("runs", [])[0].get("tool", {}).get("driver", {}).get("rules", []):
+                uriHelp = rule.get("helpUri", None)
+                if uriHelp is not None:
+                    details = scrape_policy_details(f"{uriHelp}.plain.html".replace("docs.prismacloud.io/en/", "docs.prismacloud.io/docs/en/"),rule)
+                    rule["fullDescription"] = {"text": details["fullDescription"]}
+                    rule["properties"] = details["properties"]
+
+            with open("checkov-updated.sarif", "w") as f:
+                json.dump(sarif, f, indent=2)
+
+        shell: python
+        
+      - name: Upload SARIF file
+        uses: github/codeql-action/upload-sarif@v4
+        
+        # Results are generated only on a success or failure
+        # this is required since GitHub by default won't run the next step
+        # when the previous one has failed. Security checks that do not pass will 'fail'.
+        # An alternative is to add `continue-on-error: true` to the previous step
+        # Or 'soft_fail: true' to checkov.
+        if: success() || failure()
+        with:
+          sarif_file: checkov-updated.sarif
